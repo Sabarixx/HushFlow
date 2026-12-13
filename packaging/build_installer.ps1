@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
-    Builds standalone HushFlow.exe (PyInstaller) and HushFlow-Setup-2.2.0.exe (Inno Setup 6).
-    Automatically signs generated binaries & installer with -PfxPath, -CertThumbprint,
-    or the local "HushFlow Local Code Signing" certificate in Cert:\CurrentUser\My.
+    Builds standalone HushFlow.exe (PyInstaller) and HushFlow-Setup-2.2.0.exe + HushFlow-Setup.exe (Inno Setup 6).
+    Signs binaries only when -PfxPath, -CertThumbprint, or -UseLocalCert is explicitly specified.
 #>
 param(
     [string]$PfxPath = "",
     [string]$PfxPassword = "",
-    [string]$CertThumbprint = ""
+    [string]$CertThumbprint = "",
+    [switch]$UseLocalCert
 )
 
 $ErrorActionPreference = "Stop"
@@ -15,7 +15,7 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RootDir = Split-Path -Parent $ScriptDir
 Set-Location $RootDir
 
-if (-not $PfxPath -and -not $CertThumbprint) {
+if ($UseLocalCert -and -not $PfxPath -and -not $CertThumbprint) {
     $autoCert = Get-ChildItem Cert:\CurrentUser\My -ErrorAction SilentlyContinue |
         Where-Object {
             $_.Subject -like "*HushFlow Local Code Signing*" -and
@@ -26,22 +26,34 @@ if (-not $PfxPath -and -not $CertThumbprint) {
         Select-Object -First 1
     if ($autoCert) {
         $CertThumbprint = $autoCert.Thumbprint
-        Write-Host "[INFO] Auto-selected local Code Signing cert: $CertThumbprint" -ForegroundColor DarkGray
+        Write-Host "[INFO] Selected local Code Signing cert: $CertThumbprint" -ForegroundColor DarkGray
     }
 }
 
-Write-Host "[1/5] Generating 4x supersampled HushFlow brand assets..." -ForegroundColor Cyan
+Write-Host "[1/6] Reading version and generating 4x supersampled HushFlow brand assets..." -ForegroundColor Cyan
+$AppVersion = (python -c "import app_paths; print(app_paths.APP_VERSION)").Trim()
+if ($LASTEXITCODE -ne 0 -or -not $AppVersion) { throw "Failed to resolve APP_VERSION from app_paths.py" }
 python brand_assets.py
 if ($LASTEXITCODE -ne 0) { throw "Brand asset generation failed." }
 
-Write-Host "[2/5] Stopping any running HushFlow / whisper-server instances..." -ForegroundColor Cyan
+Write-Host "[2/6] Stopping any running HushFlow / whisper-server instances..." -ForegroundColor Cyan
 Get-Process -Name "HushFlow", "whisper-server" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
-Write-Host "[3/5] Building standalone HushFlow.exe via PyInstaller..." -ForegroundColor Cyan
+Write-Host "[3/6] Building standalone HushFlow.exe via PyInstaller..." -ForegroundColor Cyan
 if (Test-Path "$RootDir\build") { Remove-Item "$RootDir\build" -Recurse -Force }
 if (Test-Path "$RootDir\dist\HushFlow") { Remove-Item "$RootDir\dist\HushFlow" -Recurse -Force }
 pyinstaller --noconfirm --clean "$ScriptDir\HushFlow.spec"
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed." }
+
+Write-Host "[4/6] Verifying bundled whisper.cpp runtime executables & DLLs..." -ForegroundColor Cyan
+$BinDir = "$RootDir\dist\HushFlow\_internal\bin"
+$RequiredBinFiles = @("whisper-server.exe", "whisper-cli.exe", "whisper.dll", "ggml.dll", "ggml-cpu.dll", "ggml-base.dll")
+foreach ($file in $RequiredBinFiles) {
+    $target = Join-Path $BinDir $file
+    if (-not (Test-Path $target)) {
+        throw "Missing bundled runtime file in package: $target"
+    }
+}
 
 function Invoke-CodeSign {
     param([string]$TargetFile)
@@ -72,11 +84,11 @@ function Invoke-CodeSign {
 }
 
 if ($PfxPath -or $CertThumbprint) {
-    Write-Host "[3b] Signing HushFlow.exe binary..." -ForegroundColor Cyan
+    Write-Host "[4b] Signing HushFlow.exe binary..." -ForegroundColor Cyan
     Invoke-CodeSign "$RootDir\dist\HushFlow\HushFlow.exe"
 }
 
-Write-Host "[4/5] Compiling Windows Installer via Inno Setup 6..." -ForegroundColor Cyan
+Write-Host "[5/6] Compiling 1-Click Windows Installer via Inno Setup 6..." -ForegroundColor Cyan
 $isccCandidates = @(
     "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
     "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
@@ -85,22 +97,28 @@ $isccCandidates = @(
 $Iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $Iscc) { throw "Inno Setup 6 (ISCC.exe) not found. Install via: winget install JRSoftware.InnoSetup" }
 
-& $Iscc "$ScriptDir\HushFlow.iss"
+& $Iscc "/DMyAppVersion=$AppVersion" "$ScriptDir\HushFlow.iss"
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed." }
 
-$SetupExe = "$RootDir\dist\HushFlow-Setup-2.2.0.exe"
+$SetupExe = "$RootDir\dist\HushFlow-Setup-$AppVersion.exe"
 if ($PfxPath -or $CertThumbprint) {
     Invoke-CodeSign $SetupExe
 }
+$LatestSetupExe = "$RootDir\dist\HushFlow-Setup.exe"
+Copy-Item $SetupExe $LatestSetupExe -Force
 
-Write-Host "[5/5] Writing SHA-256 verification checksums..." -ForegroundColor Cyan
-$ExeHash = (Get-FileHash "$RootDir\dist\HushFlow\HushFlow.exe" -Algorithm SHA256).Hash
-$SrvHash = (Get-FileHash "$RootDir\dist\HushFlow\_internal\bin\whisper-server.exe" -Algorithm SHA256).Hash
-$CliHash = (Get-FileHash "$RootDir\dist\HushFlow\_internal\bin\whisper-cli.exe" -Algorithm SHA256).Hash
-$SetupHash = (Get-FileHash $SetupExe -Algorithm SHA256).Hash
-"SHA256 HushFlow.exe: $ExeHash`r`nSHA256 whisper-server.exe: $SrvHash`r`nSHA256 whisper-cli.exe: $CliHash`r`nSHA256 HushFlow-Setup-2.2.0.exe: $SetupHash" | Set-Content "$RootDir\dist\CHECKSUMS.txt"
+Write-Host "[6/6] Writing SHA-256 verification checksums..." -ForegroundColor Cyan
+$Lines = New-Object System.Collections.Generic.List[string]
+$Lines.Add("SHA256 HushFlow.exe: $((Get-FileHash "$RootDir\dist\HushFlow\HushFlow.exe" -Algorithm SHA256).Hash)")
+foreach ($file in $RequiredBinFiles) {
+    $Lines.Add("SHA256 ${file}: $((Get-FileHash (Join-Path $BinDir $file) -Algorithm SHA256).Hash)")
+}
+$Lines.Add("SHA256 HushFlow-Setup-$AppVersion.exe: $((Get-FileHash $SetupExe -Algorithm SHA256).Hash)")
+$Lines.Add("SHA256 HushFlow-Setup.exe: $((Get-FileHash $LatestSetupExe -Algorithm SHA256).Hash)")
+$Lines | Set-Content "$RootDir\dist\CHECKSUMS.txt"
 
 Write-Host "`n[SUCCESS] Build Complete:" -ForegroundColor Green
 Write-Host "  Standalone App : $RootDir\dist\HushFlow\HushFlow.exe"
 Write-Host "  Windows Setup  : $SetupExe"
+Write-Host "  Latest Alias   : $LatestSetupExe"
 Write-Host "  SHA-256 Hashes : $RootDir\dist\CHECKSUMS.txt"

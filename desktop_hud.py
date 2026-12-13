@@ -12,62 +12,66 @@ import time
 import math
 import threading
 import ctypes
-from ctypes import wintypes
-import win32gui
-import win32con
-import win32api
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from app_paths import load_config, save_config
+from platform_compat import IS_WINDOWS, get_screen_work_area_bounds
 
-# Set Per-Monitor DPI Awareness before creating any windows
-try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)
-except Exception:
+if IS_WINDOWS:
+    from ctypes import wintypes
+    import win32gui
+    import win32con
+    import win32api
+    # Set Per-Monitor DPI Awareness before creating any windows
     try:
-        ctypes.windll.user32.SetProcessDPIAware()
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
-        pass
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+else:
+    wintypes = None
+    win32gui = None
+    win32con = None
+    win32api = None
 
 RENDER_SCALE = 3
 
 
-class BITMAPINFOHEADER(ctypes.Structure):
-    _fields_ = [
-        ("biSize", wintypes.DWORD),
-        ("biWidth", wintypes.LONG),
-        ("biHeight", wintypes.LONG),
-        ("biPlanes", wintypes.WORD),
-        ("biBitCount", wintypes.WORD),
-        ("biCompression", wintypes.DWORD),
-        ("biSizeImage", wintypes.DWORD),
-        ("biXPelsPerMeter", wintypes.LONG),
-        ("biYPelsPerMeter", wintypes.LONG),
-        ("biClrUsed", wintypes.DWORD),
-        ("biClrImportant", wintypes.DWORD),
-    ]
+if IS_WINDOWS:
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", wintypes.DWORD),
+            ("biWidth", wintypes.LONG),
+            ("biHeight", wintypes.LONG),
+            ("biPlanes", wintypes.WORD),
+            ("biBitCount", wintypes.WORD),
+            ("biCompression", wintypes.DWORD),
+            ("biSizeImage", wintypes.DWORD),
+            ("biXPelsPerMeter", wintypes.LONG),
+            ("biYPelsPerMeter", wintypes.LONG),
+            ("biClrUsed", wintypes.DWORD),
+            ("biClrImportant", wintypes.DWORD),
+        ]
 
 
-class BLENDFUNCTION(ctypes.Structure):
-    _fields_ = [
-        ("BlendOp", ctypes.c_byte),
-        ("BlendFlags", ctypes.c_byte),
-        ("SourceConstantAlpha", ctypes.c_byte),
-        ("AlphaFormat", ctypes.c_byte),
-    ]
+    class BLENDFUNCTION(ctypes.Structure):
+        _fields_ = [
+            ("BlendOp", ctypes.c_byte),
+            ("BlendFlags", ctypes.c_byte),
+            ("SourceConstantAlpha", ctypes.c_byte),
+            ("AlphaFormat", ctypes.c_byte),
+        ]
+else:
+    BITMAPINFOHEADER = None
+    BLENDFUNCTION = None
 
 
 def get_screen_work_area():
-    """Retrieve true desktop work area excluding Windows taskbars and docked appbars."""
-    try:
-        rect = wintypes.RECT()
-        ctypes.windll.user32.SystemParametersInfoW(win32con.SPI_GETWORKAREA, 0, ctypes.byref(rect), 0)
-        return rect.left, rect.top, rect.right, rect.bottom
-    except Exception:
-        w = win32api.GetSystemMetrics(win32con.SM_CXSCREEN)
-        h = win32api.GetSystemMetrics(win32con.SM_CYSCREEN)
-        return 0, 0, w, h
+    """Retrieve true desktop work area excluding OS taskbars and docked appbars."""
+    return get_screen_work_area_bounds()
 
 
 class DesktopHUD:
@@ -285,6 +289,9 @@ class DesktopHUD:
                 )
 
     def _window_thread(self):
+        if not IS_WINDOWS or win32gui is None:
+            self.ready_event.set()
+            return
         self._create_or_restore_window()
         self.ready_event.set()
 
@@ -697,7 +704,7 @@ class DesktopHUD:
 
     def ensure_alive(self):
         """Active watchdog called by main loop to keep window & GUI thread healthy."""
-        if not self.running:
+        if not IS_WINDOWS or win32gui is None or not self.running:
             return
         if not self.thread or not self.thread.is_alive():
             self.thread = threading.Thread(target=self._window_thread, daemon=True)
@@ -738,7 +745,7 @@ class DesktopHUD:
             self._pressed_btn = None
         if state == "done":
             self.done_timestamp = time.time()
-        if self.visible and self.hwnd and win32gui.IsWindow(self.hwnd):
+        if IS_WINDOWS and win32gui is not None and self.visible and self.hwnd and win32gui.IsWindow(self.hwnd):
             try:
                 win32gui.SetWindowPos(
                     self.hwnd,
@@ -754,7 +761,7 @@ class DesktopHUD:
 
     def set_visible(self, visible):
         self.visible = visible
-        if self.hwnd and win32gui.IsWindow(self.hwnd):
+        if IS_WINDOWS and win32gui is not None and self.hwnd and win32gui.IsWindow(self.hwnd):
             cmd = win32con.SW_SHOWNOACTIVATE if visible else win32con.SW_HIDE
             win32gui.ShowWindow(self.hwnd, cmd)
             if visible:
@@ -770,7 +777,7 @@ class DesktopHUD:
 
     def close(self):
         self.running = False
-        if self.hwnd and win32gui.IsWindow(self.hwnd):
+        if IS_WINDOWS and win32gui is not None and self.hwnd and win32gui.IsWindow(self.hwnd):
             try:
                 win32gui.DestroyWindow(self.hwnd)
             except Exception:

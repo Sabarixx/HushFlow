@@ -13,7 +13,6 @@ Provides:
 
 import base64
 import ctypes
-from ctypes import wintypes
 import hashlib
 import hmac
 import json
@@ -23,7 +22,20 @@ import re
 import secrets
 import threading
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
+
+from platform_compat import (
+    IS_WINDOWS,
+    get_user_data_dir,
+    harden_posix_permissions,
+    posix_protect_bytes,
+    posix_unprotect_bytes,
+)
+
+if IS_WINDOWS:
+    from ctypes import wintypes
+else:
+    wintypes = None
 
 try:
     import ntsecuritycon
@@ -37,6 +49,7 @@ except ImportError:
     _WIN32_ACL_AVAILABLE = False
 
 DPAPI_PREFIX = "dpapi:v1:"
+POSIX_SECRET_PREFIX = "posix:v1:"
 CRYPTPROTECT_UI_FORBIDDEN = 0x01
 MAX_IPC_BYTES = 32768
 MAX_RULE_COUNT = 500
@@ -123,7 +136,7 @@ def _make_blob(raw: bytes) -> Tuple[_DATA_BLOB, Optional[ctypes.Array]]:
 
 
 def is_dpapi_protected(value: Any) -> bool:
-    return isinstance(value, str) and value.startswith(DPAPI_PREFIX)
+    return isinstance(value, str) and (value.startswith(DPAPI_PREFIX) or value.startswith(POSIX_SECRET_PREFIX))
 
 
 def dpapi_protect_bytes(raw: bytes, purpose: str = "secret") -> bytes:
@@ -214,26 +227,39 @@ def dpapi_unprotect_bytes(cipher: bytes, purpose: str = "secret") -> bytes:
 
 
 def protect_string(plaintext: str, purpose: str = "secret") -> str:
-    """Encrypt a UTF-8 string with DPAPI and tag with 'dpapi:v1:'."""
+    """Encrypt a UTF-8 string with Windows DPAPI (or POSIX 0600 sealed envelope)."""
     val = (plaintext or "").strip()
     if not val:
         return ""
     if is_dpapi_protected(val):
         return val
-    cipher = dpapi_protect_bytes(val.encode("utf-8"), purpose=purpose)
-    return DPAPI_PREFIX + base64.b64encode(cipher).decode("ascii")
+    if IS_WINDOWS:
+        cipher = dpapi_protect_bytes(val.encode("utf-8"), purpose=purpose)
+        return DPAPI_PREFIX + base64.b64encode(cipher).decode("ascii")
+    cipher = posix_protect_bytes(val.encode("utf-8"), get_user_data_dir("HushFlow"), purpose=purpose)
+    return POSIX_SECRET_PREFIX + base64.b64encode(cipher).decode("ascii")
 
 
 def unprotect_string(stored: str, purpose: str = "secret") -> str:
     """
-    Decrypt a 'dpapi:v1:...' string; fail closed ('') if ciphertext is corrupted/invalid.
-    Legacy plaintext strings without DPAPI_PREFIX pass through for one-time migration.
+    Decrypt a protected secret string; fail closed ('') if ciphertext is corrupted/invalid.
+    Legacy plaintext strings pass through for one-time migration.
     """
     val = (stored or "").strip()
     if not val:
         return ""
     if not is_dpapi_protected(val):
         return val
+    if val.startswith(POSIX_SECRET_PREFIX):
+        b64 = val[len(POSIX_SECRET_PREFIX):]
+        try:
+            cipher = base64.b64decode(b64.encode("ascii"), validate=True)
+            plain = posix_unprotect_bytes(cipher, get_user_data_dir("HushFlow"), purpose=purpose)
+            return plain.decode("utf-8").strip()
+        except Exception:
+            return ""
+    if not IS_WINDOWS:
+        return ""
     b64 = val[len(DPAPI_PREFIX):]
     try:
         cipher = base64.b64decode(b64.encode("ascii"), validate=True)
@@ -249,11 +275,15 @@ def unprotect_string(stored: str, purpose: str = "secret") -> str:
 
 def harden_path_acl(path: str, is_dir: Optional[bool] = None, force: bool = False) -> bool:
     """
-    Remove inherited multi-SID permissions and restrict path DACL strictly to
-    the current Windows user and NT AUTHORITY\\SYSTEM.
+    Restrict file/directory permissions strictly to the current user (NTFS DACL on
+    Windows, chmod 0700/0600 on POSIX).
     """
-    if not path or not os.path.exists(path) or not _WIN32_ACL_AVAILABLE:
+    if not path or not os.path.exists(path):
         return False
+    if not IS_WINDOWS or not _WIN32_ACL_AVAILABLE:
+        if is_dir is None:
+            is_dir = os.path.isdir(path)
+        return harden_posix_permissions(path, is_dir=is_dir)
     norm = os.path.normcase(os.path.abspath(path))
     if not force and norm in _HARDENED_PATHS_CACHE:
         return True
@@ -438,6 +468,8 @@ def sha256_file(path: str, chunk_size: int = 1024 * 1024) -> str:
 
 def verify_authenticode_signature(path: str) -> Tuple[bool, str]:
     """Verify PE Authenticode digital signature using Windows WinVerifyTrust."""
+    if not IS_WINDOWS:
+        return False, "Authenticode verification is Windows-only."
     if not path or not os.path.isfile(path) or os.path.islink(path):
         return False, "Invalid binary path."
     try:
@@ -518,6 +550,31 @@ def verify_executable_integrity(path: str, expected_sha256: str) -> Tuple[bool, 
     return False, f"{info_hash}; {info_sig}"
 
 
+def verify_whisper_bundle(
+    binary_path: str,
+    expected_sha_map: Dict[str, str],
+    runtime_dlls: Sequence[str] = ("whisper.dll", "ggml.dll", "ggml-cpu.dll", "ggml-base.dll"),
+) -> Tuple[bool, str]:
+    """Verify primary whisper executable and any pinned sibling runtime DLLs."""
+    base_name = os.path.basename(binary_path or "").lower()
+    exp_sha = expected_sha_map.get(base_name, "")
+    if exp_sha:
+        ok, reason = verify_executable_integrity(binary_path, exp_sha)
+        if not ok:
+            return False, f"{base_name}: {reason}"
+
+    if IS_WINDOWS and binary_path:
+        bin_dir = os.path.dirname(os.path.abspath(binary_path))
+        for dll_name in runtime_dlls:
+            dll_sha = expected_sha_map.get(dll_name.lower(), "")
+            dll_path = os.path.join(bin_dir, dll_name)
+            if dll_sha and os.path.exists(dll_path):
+                ok_dll, reason_dll = verify_executable_integrity(dll_path, dll_sha)
+                if not ok_dll:
+                    return False, f"{dll_name}: {reason_dll}"
+    return True, "ok"
+
+
 def verify_file_integrity(
     path: str,
     expected_sha256: str,
@@ -548,11 +605,18 @@ def verify_file_integrity(
 
 def copy_private_clipboard(text: str, retries: int = 6) -> bool:
     """
-    Place text onto Windows clipboard alongside privacy exclusion formats:
-    - ExcludeClipboardContentFromMonitorProcessing
-    - CanIncludeInClipboardHistory = 0 (blocks Win+V logging)
-    - CanUploadToCloudClipboard = 0 (blocks Microsoft Cloud Clipboard sync)
+    Place text onto clipboard alongside Windows privacy exclusion formats
+    (or pyperclip fallback on POSIX).
     """
+    if not IS_WINDOWS:
+        try:
+            import pyperclip
+
+            pyperclip.copy(text or "")
+            return True
+        except Exception:
+            return False
+
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
 
@@ -683,6 +747,8 @@ def send_text_unicode(text: str, batch_chars: int = 32) -> bool:
     """
     if not text:
         return True
+    if not IS_WINDOWS:
+        return False
     try:
         SendInput, KEYBDINPUT, INPUT, _ = _sendinput_types()
         INPUT_KEYBOARD = 1

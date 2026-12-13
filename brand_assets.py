@@ -7,7 +7,7 @@ import os
 from typing import Tuple
 from PIL import Image, ImageDraw
 
-from app_paths import get_resource_path, SOURCE_DIR
+from app_paths import IS_FROZEN, SOURCE_DIR, USER_DATA_DIR, get_resource_path
 
 
 def _lerp_color(c1: Tuple[int, int, int], c2: Tuple[int, int, int], t: float) -> Tuple[int, int, int]:
@@ -136,7 +136,7 @@ def get_app_icon_path() -> str:
         p = get_resource_path(*parts)
         if os.path.exists(p):
             return p
-    ico_path, _ = generate_brand_files(SOURCE_DIR)
+    ico_path, _ = generate_brand_files(USER_DATA_DIR if IS_FROZEN else SOURCE_DIR)
     return ico_path
 
 
@@ -144,7 +144,7 @@ def get_app_logo_path() -> str:
     p = get_resource_path("assets", "hushflow_logo.png")
     if os.path.exists(p):
         return p
-    _, png_path = generate_brand_files(SOURCE_DIR)
+    _, png_path = generate_brand_files(USER_DATA_DIR if IS_FROZEN else SOURCE_DIR)
     return png_path
 
 

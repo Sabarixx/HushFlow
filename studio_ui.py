@@ -1590,15 +1590,31 @@ _STUDIO_JS = r"""
     const sizeMb = (snap && snap.model_size_mb) || 190;
 
     if (isCloud) {
-      sBtn.textContent = hasKey ? 'Cloud Ready' : (snap.fallback_ready ? 'Fallback Ready' : 'Key Needed');
-      sBtn.disabled = true;
-      sProg.style.width = hasKey ? '100%' : '45%';
-      oBtn.textContent = hasKey ? 'Cloud Ready' : (snap.fallback_ready ? 'Fallback Ready' : 'Key Optional');
-      oBtn.disabled = true;
-      oDesc.textContent = hasKey
-        ? 'Groq Cloud Whisper Turbo is armed with live VAD streaming!'
-        : 'Paste your Groq API key below for ~150 ms cloud transcription (local fallback is already ready).';
-      oProg.style.width = hasKey ? '100%' : '50%';
+      if (hasKey) {
+        sBtn.textContent = 'Cloud Ready';
+        sBtn.disabled = true;
+        sProg.style.width = '100%';
+        oBtn.textContent = 'Cloud Ready';
+        oBtn.disabled = true;
+        oDesc.textContent = 'Groq Cloud Whisper Turbo is armed with live VAD streaming!';
+        oProg.style.width = '100%';
+      } else if (snap.fallback_ready) {
+        sBtn.textContent = 'Fallback Ready';
+        sBtn.disabled = true;
+        sProg.style.width = '100%';
+        oBtn.textContent = 'Fallback Ready';
+        oBtn.disabled = true;
+        oDesc.textContent = 'Offline local model is ready! Paste an optional Groq API key below for ~150 ms cloud speed.';
+        oProg.style.width = '100%';
+      } else {
+        sBtn.textContent = 'Download Local (190 MB)';
+        sBtn.disabled = false;
+        sProg.style.width = '0%';
+        oBtn.textContent = 'Download Local (190 MB)';
+        oBtn.disabled = false;
+        oDesc.textContent = 'Paste a Groq API key below for ~150 ms cloud speed, or download the 190 MB offline model.';
+        oProg.style.width = '0%';
+      }
       return;
     }
 
@@ -1767,12 +1783,15 @@ _STUDIO_JS = r"""
   async function downloadSelectedModel() {
     document.getElementById('btn-dl-model').textContent = 'Downloading...';
     document.getElementById('btn-dl-model').disabled = true;
-    applySnapshot(await window.pywebview.api.download_model(document.getElementById('set-model').value));
+    const chosen = document.getElementById('set-model').value;
+    const target = state.is_cloud ? ((state.cfg && state.cfg.local_fallback_model) || 'small.en-q5_1') : chosen;
+    applySnapshot(await window.pywebview.api.download_model(target));
   }
   async function onboardDownloadModel() {
     document.getElementById('onboard-dl-btn').textContent = 'Downloading...';
     document.getElementById('onboard-dl-btn').disabled = true;
-    applySnapshot(await window.pywebview.api.download_model(state.cfg.model || 'small.en-q5_1'));
+    const target = state.is_cloud ? ((state.cfg && state.cfg.local_fallback_model) || 'small.en-q5_1') : (state.cfg.model || 'small.en-q5_1');
+    applySnapshot(await window.pywebview.api.download_model(target));
   }
   async function onToggleAutoStart(enabled) { applySnapshot(await window.pywebview.api.set_autostart(enabled)); }
   async function purgeVault() { applySnapshot(await window.pywebview.api.purge_vault()); }

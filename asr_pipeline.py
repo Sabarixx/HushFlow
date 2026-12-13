@@ -28,7 +28,10 @@ import requests.adapters
 
 from app_paths import (
     BUNDLED_BINARY_SHA256,
+    BUNDLE_DIR,
+    INSTALL_DIR,
     MODEL_REGISTRY,
+    WHISPER_RUNTIME_DLLS,
     canonical_model_key,
     expected_model_integrity,
     get_groq_api_key,
@@ -36,13 +39,14 @@ from app_paths import (
     is_cloud_model,
     resolve_model_path,
 )
+from platform_compat import get_hidden_creationflags, get_subprocess_env
 from security_utils import (
     MAX_AUDIO_WAV_BYTES,
     TokenBucketRateLimiter,
     harden_path_acl,
     safe_error_summary,
-    verify_executable_integrity,
     verify_file_integrity,
+    verify_whisper_bundle,
 )
 
 try:
@@ -291,14 +295,16 @@ class ASREngine:
         except Exception as exc:
             logging.warning(f"whisper-server inference failed ({safe_error_summary(exc)}); checking CLI fallback.")
 
-        # 3. Last-resort whisper-cli.exe Fallback (SHA-256 verified binary & model)
+        # 3. Last-resort whisper-cli Fallback (SHA-256 verified binary, runtime DLLs & model)
         if self.whisper_cli_path and os.path.exists(self.whisper_cli_path) and temp_wav_path:
-            cli_sha = BUNDLED_BINARY_SHA256.get(os.path.basename(self.whisper_cli_path).lower())
-            if cli_sha:
-                ok_cli, reason_cli = verify_executable_integrity(self.whisper_cli_path, cli_sha)
-                if not ok_cli:
-                    logging.error(f"Refusing whisper-cli execution ({reason_cli}).")
-                    return "", "none"
+            ok_cli, reason_cli = verify_whisper_bundle(
+                self.whisper_cli_path,
+                BUNDLED_BINARY_SHA256,
+                WHISPER_RUNTIME_DLLS,
+            )
+            if not ok_cli:
+                logging.error(f"Refusing whisper-cli execution ({reason_cli}).")
+                return "", "none"
 
             fallback_model = config.get("local_fallback_model", "small.en-q5_1")
             model_path = resolve_model_path(fallback_model if is_cloud_model(model_key) else model_key)
@@ -332,7 +338,8 @@ class ASREngine:
                         text=True,
                         encoding="utf-8",
                         timeout=dyn_timeout,
-                        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                        env=get_subprocess_env(self.whisper_cli_path, (BUNDLE_DIR, INSTALL_DIR)),
+                        creationflags=get_hidden_creationflags(),
                     )
                     return res.stdout.strip(), "local:whisper-cli"
                 except Exception as exc:

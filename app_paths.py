@@ -7,11 +7,11 @@ import os
 import sys
 import json
 import shutil
-import platform
 from typing import Dict, List, Optional, Tuple
 
 import psutil
 
+from platform_compat import IS_WINDOWS, get_os_display_name, get_user_data_dir
 from security_utils import (
     atomic_write_text,
     classify_window_category,
@@ -34,8 +34,7 @@ SOURCE_DIR = os.path.dirname(os.path.abspath(__file__))
 INSTALL_DIR = os.path.dirname(sys.executable) if IS_FROZEN else SOURCE_DIR
 BUNDLE_DIR = getattr(sys, "_MEIPASS", INSTALL_DIR) if IS_FROZEN else SOURCE_DIR
 
-LOCAL_APPDATA = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-USER_DATA_DIR = os.path.join(LOCAL_APPDATA, APP_NAME)
+USER_DATA_DIR = get_user_data_dir(APP_NAME)
 CONFIG_PATH = os.path.join(USER_DATA_DIR, "config.json")
 MODELS_DIR = os.path.join(USER_DATA_DIR, "models")
 VAULT_DIR = os.path.join(USER_DATA_DIR, "vault")
@@ -101,7 +100,18 @@ MODEL_REGISTRY = {
 BUNDLED_BINARY_SHA256 = {
     "whisper-server.exe": "3dcfe9aa94e53e98d9a8d8584b78dc8e6c921269fbc8a4f17b17b915a752775c",
     "whisper-cli.exe": "e0edcaf6b84f4faf89d6a170e5ea88940d876fe7d2069255926677b4882ad11c",
+    "whisper.dll": "d4f9fb812680755429cb67e256eb73bdd1c2f22389ef95851a2684503ff7236c",
+    "ggml.dll": "84ae490e0689768273e3a4c5eeec7c8bd009070563f93c648d4c09f8fb7b315a",
+    "ggml-cpu.dll": "8865ad343103076f62d45ba5435d0ac13674000019d3845d2a4b5e6c236efa8a",
+    "ggml-base.dll": "d67d6bd4af1801d7c5d6feda38b1ac401c39975815ac18ee29b12b448ee41d36",
 }
+
+WHISPER_RUNTIME_DLLS = (
+    "whisper.dll",
+    "ggml.dll",
+    "ggml-cpu.dll",
+    "ggml-base.dll",
+)
 
 MODEL_ALIASES = {
     "groq": "groq-whisper-large-v3-turbo",
@@ -157,13 +167,17 @@ def get_resource_path(*parts: str) -> str:
 
 
 def find_binary(filename: str) -> str:
-    """Locate bundled whisper.cpp static executables."""
-    for base in (BUNDLE_DIR, INSTALL_DIR, SOURCE_DIR):
-        for sub in (("bin", filename), (filename,), ("build", "bin", "Release", filename)):
-            candidate = os.path.join(base, *sub)
-            if os.path.exists(candidate):
-                return candidate
-    return os.path.join(INSTALL_DIR, "bin", filename)
+    """Locate bundled whisper.cpp executables across Windows and POSIX hosts."""
+    names = [filename]
+    if not IS_WINDOWS and filename.lower().endswith(".exe"):
+        names.append(filename[:-4])
+    for name in names:
+        for base in (BUNDLE_DIR, INSTALL_DIR, SOURCE_DIR):
+            for sub in (("bin", name), (name,), ("build", "bin", "Release", name), ("build", "bin", name)):
+                candidate = os.path.join(base, *sub)
+                if os.path.exists(candidate):
+                    return candidate
+    return os.path.join(INSTALL_DIR, "bin", names[-1])
 
 
 def canonical_model_key(model_name: Optional[str]) -> str:
@@ -446,21 +460,14 @@ def purge_vault_audio_and_logs() -> Tuple[int, bool]:
 
 def get_hardware_summary() -> Dict[str, str]:
     """Inspect real host hardware specs dynamically (no hardcoded strings)."""
-    os_name = f"Windows {platform.release()}"
-    try:
-        win_ver = sys.getwindowsversion()
-        if win_ver.build >= 22000:
-            os_name = "Windows 11"
-    except Exception:
-        pass
-
+    os_display = get_os_display_name()
     ram_gb = max(1, round(psutil.virtual_memory().total / (1024 ** 3)))
     cores_logical = psutil.cpu_count(logical=True) or 4
     cores_phys = psutil.cpu_count(logical=False) or cores_logical
     opt_threads = str(min(8, max(2, cores_logical)))
 
     return {
-        "os": f"{os_name} ({platform.machine()})",
+        "os": os_display,
         "ram": f"{ram_gb} GB RAM",
         "threads": f"{opt_threads} Threads ({cores_phys} Cores)",
         "opt_threads_num": opt_threads,

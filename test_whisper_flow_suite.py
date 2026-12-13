@@ -259,10 +259,12 @@ def test_double_tap_lock_and_hud_pill():
     finally:
         hud.close()
 
-    # Case 8: Studio HTML exposes double-tap toggle cleanly
+    # Case 8: Studio HTML exposes double-tap toggle & onboarding local fallback download cleanly
     html = build_studio_html(wfs._load_logo_data_uri())
     assert "chk-double-tap" in html and "Double-Tap Alt Lock" in html
     assert "lock-hotkey-display" in html
+    assert "Download Local (190 MB)" in html
+    assert "state.cfg.local_fallback_model" in html
 
     print("  [PASS] Double-Tap Lock, Long Dictation State Machine & HUD Pill Controls passed 100%.\n")
 
@@ -357,15 +359,16 @@ def test_security_hardening():
     import tempfile
     import security_utils as su
 
-    # 1. DPAPI secret round-trip & tamper fail-closed
+    # 1. Secret protection round-trip & tamper fail-closed
     sample_secret = "gsk_unit_test_secret_9876543210"
     enc = su.protect_string(sample_secret, purpose="groq_api_key")
-    assert enc.startswith("dpapi:v1:")
+    expected_prefix = "dpapi:v1:" if os.name == "nt" else "posix:v1:"
+    assert enc.startswith(expected_prefix)
     assert sample_secret not in enc
     assert su.unprotect_string(enc, purpose="groq_api_key") == sample_secret
-    assert su.unprotect_string("dpapi:v1:AAAA_CORRUPTED_DATA", purpose="groq_api_key") == ""
+    assert su.unprotect_string(f"{expected_prefix}AAAA_CORRUPTED_DATA", purpose="groq_api_key") == ""
 
-    # 2. On-disk config encrypts key and strips multi-SID inherited ACLs
+    # 2. On-disk config encrypts key and restricts permissions
     cfg_orig = app_paths.load_config()
     try:
         cfg_tmp = dict(cfg_orig)
@@ -373,19 +376,23 @@ def test_security_hardening():
         assert app_paths.save_config(cfg_tmp)
         with open(app_paths.CONFIG_PATH, "r", encoding="utf-8") as f:
             raw_disk = json.load(f)
-        assert raw_disk["groq_api_key"].startswith("dpapi:v1:"), "On-disk config must encrypt API key with DPAPI!"
+        assert raw_disk["groq_api_key"].startswith(expected_prefix), "On-disk config must encrypt API key!"
         assert sample_secret not in raw_disk["groq_api_key"]
         loaded = app_paths.load_config()
         assert loaded["groq_api_key"] == sample_secret
 
-        import win32security
-        sd = win32security.GetNamedSecurityInfo(
-            app_paths.CONFIG_PATH,
-            win32security.SE_FILE_OBJECT,
-            win32security.DACL_SECURITY_INFORMATION,
-        )
-        dacl = sd.GetSecurityDescriptorDacl()
-        assert dacl.GetAceCount() == 2, f"Expected strictly user + SYSTEM ACLs, got {dacl.GetAceCount()} ACEs"
+        if os.name == "nt":
+            import win32security
+            sd = win32security.GetNamedSecurityInfo(
+                app_paths.CONFIG_PATH,
+                win32security.SE_FILE_OBJECT,
+                win32security.DACL_SECURITY_INFORMATION,
+            )
+            dacl = sd.GetSecurityDescriptorDacl()
+            assert dacl.GetAceCount() == 2, f"Expected strictly user + SYSTEM ACLs, got {dacl.GetAceCount()} ACEs"
+        else:
+            mode = os.stat(app_paths.CONFIG_PATH).st_mode & 0o777
+            assert mode == 0o600, f"Expected 0600 POSIX permissions, got {oct(mode)}"
     finally:
         app_paths.save_config(cfg_orig)
 
@@ -470,12 +477,16 @@ def test_security_hardening():
     finally:
         su.copy_private_clipboard(prev_clip or "")
 
-    # 8. Binary & model SHA-256 verification + rate limiter
+    # 8. Binary, runtime DLL & model SHA-256 verification + rate limiter
     srv_bin = app_paths.find_binary("whisper-server.exe")
     cli_bin = app_paths.find_binary("whisper-cli.exe")
-    ok_s, _ = su.verify_executable_integrity(srv_bin, app_paths.BUNDLED_BINARY_SHA256["whisper-server.exe"])
-    ok_c, _ = su.verify_executable_integrity(cli_bin, app_paths.BUNDLED_BINARY_SHA256["whisper-cli.exe"])
-    assert ok_s and ok_c, "Bundled whisper binaries must pass integrity check"
+    if os.name == "nt":
+        ok_s, err_s = su.verify_whisper_bundle(srv_bin, app_paths.BUNDLED_BINARY_SHA256, app_paths.WHISPER_RUNTIME_DLLS)
+        ok_c, err_c = su.verify_whisper_bundle(cli_bin, app_paths.BUNDLED_BINARY_SHA256, app_paths.WHISPER_RUNTIME_DLLS)
+        assert ok_s and ok_c, f"Bundled whisper binaries & DLLs must pass integrity check ({err_s}; {err_c})"
+        bin_dir = os.path.dirname(srv_bin)
+        for dll in app_paths.WHISPER_RUNTIME_DLLS:
+            assert os.path.exists(os.path.join(bin_dir, dll)), f"Missing sibling runtime DLL: {dll}"
 
     fd, fake_bin = tempfile.mkstemp(suffix=".exe")
     try:
@@ -497,6 +508,46 @@ def test_security_hardening():
     print("  [PASS] Security Hardening (DPAPI, ACLs, HMAC IPC, CSP, Privacy, Integrity) passed 100%.\n")
 
 
+def test_platform_compat():
+    print("[TEST 10/10] Testing Cross-Platform Abstraction, Port Fallback & Subprocess Env...")
+    import socket
+    import tempfile
+    import platform_compat as pc
+
+    assert pc.get_user_data_dir("HushFlow").endswith("HushFlow")
+    assert pc.get_os_display_name()
+
+    # Verify port selection cleanly falls back when preferred port is occupied
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker.bind(("127.0.0.1", 0))
+        busy_port = blocker.getsockname()[1]
+        blocker.listen(1)
+        try:
+            chosen = pc.select_available_server_port(tmp_dir, preferred_port=busy_port)
+            assert chosen != busy_port and 1024 <= chosen <= 65535
+            assert pc.read_saved_server_port(tmp_dir) == chosen
+        finally:
+            blocker.close()
+
+        # Verify POSIX sealed envelope round-trip & tamper rejection
+        sealed = pc.posix_protect_bytes(b"secret-payload", tmp_dir, purpose="test")
+        assert pc.posix_unprotect_bytes(sealed, tmp_dir, purpose="test") == b"secret-payload"
+        tampered = bytearray(sealed)
+        tampered[-1] ^= 0xFF
+        try:
+            pc.posix_unprotect_bytes(bytes(tampered), tmp_dir, purpose="test")
+            assert False, "Tampered POSIX envelope must raise ValueError"
+        except ValueError:
+            pass
+
+    # Verify subprocess env prepends binary directory cleanly
+    srv_bin = app_paths.find_binary("whisper-server.exe")
+    env = pc.get_subprocess_env(srv_bin, (app_paths.BUNDLE_DIR,))
+    assert os.path.dirname(os.path.abspath(srv_bin)) in env.get("PATH", "")
+    print("  [PASS] Cross-Platform Abstraction, Port Fallback & Subprocess Env passed 100%.\n")
+
+
 if __name__ == "__main__":
     print("==================================================")
     print("  HushFlow Production Verification Suite")
@@ -510,6 +561,7 @@ if __name__ == "__main__":
     test_double_tap_lock_and_hud_pill()
     test_streaming_vad_and_groq_pipeline()
     test_security_hardening()
+    test_platform_compat()
     print("==================================================")
-    print("  ALL 9 CRITICAL TEST SUITES PASSED (100% GREEN)")
+    print("  ALL 10 CRITICAL TEST SUITES PASSED (100% GREEN)")
     print("==================================================")

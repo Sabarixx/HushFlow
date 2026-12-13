@@ -13,7 +13,7 @@ echo.
 python --version >nul 2>&1
 if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] Python 3.10+ was not found on PATH.
-    echo For zero-dependency installation, download HushFlow-Setup.exe from GitHub Releases,
+    echo For zero-dependency 1-click installation, download HushFlow-Setup.exe from GitHub Releases,
     echo or install Python 3.10+ from https://www.python.org/
     pause
     exit /b 1

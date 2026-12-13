@@ -7,12 +7,31 @@ on:
     branches: [main]
 
 jobs:
-  test:
+  test-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - run: pip install requests groq numpy sounddevice scipy keyboard pyperclip Pillow pystray psutil pywin32 customtkinter darkdetect pywebview pytest
-      - run: pytest -v -k "not test_live_server_inference and not test_security_hardening" test_whisper_flow_suite.py
+      - run: pip install -r requirements.txt pytest
+      - run: pytest -v -k "not test_live_server_inference" test_whisper_flow_suite.py
+
+  test-cross-platform-compat:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install system audio dependency
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libportaudio2
+      - run: |
+          python -m pip install --upgrade pip
+          pip install requests groq numpy sounddevice keyboard pyperclip Pillow pystray psutil customtkinter darkdetect pywebview pytest
+      - run: python -m compileall -q .
+      - run: pytest -v -k "test_smart_cleanup or test_in_memory_wav_encoding or test_quick_fix_diff or test_streaming_vad_and_groq_pipeline or test_platform_compat" test_whisper_flow_suite.py

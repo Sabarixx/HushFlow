@@ -16,12 +16,10 @@ import time
 import socket
 import tempfile
 import subprocess
-import winsound
 import atexit
 import logging
 import json
 import threading
-import ctypes
 import io
 import shutil
 
@@ -30,6 +28,7 @@ import psutil
 from app_paths import (
     APP_NAME,
     BUNDLED_BINARY_SHA256,
+    BUNDLE_DIR,
     CONFIG_PATH,
     IS_FROZEN,
     INSTALL_DIR,
@@ -39,6 +38,7 @@ from app_paths import (
     STUDIO_IPC_PORT,
     USER_DATA_DIR,
     MODEL_REGISTRY,
+    WHISPER_RUNTIME_DLLS,
     canonical_model_key,
     ensure_initialized,
     expected_model_integrity,
@@ -50,6 +50,26 @@ from app_paths import (
     resolve_model_path,
     save_config,
 )
+from platform_compat import (
+    IS_WINDOWS,
+    acquire_single_instance_lock,
+    capture_active_window,
+    get_hidden_creationflags,
+    get_subprocess_env,
+    get_whisper_server_url,
+    get_window_title,
+    is_escape_pressed,
+    is_hotkey_combo_down,
+    is_quickfix_combo_down,
+    is_toggle_combo_down,
+    is_vk_pressed,
+    play_tone_async,
+    probe_whisper_server,
+    restore_window_focus,
+    select_available_server_port,
+    send_paste_shortcut,
+    wait_modifiers_released,
+)
 from security_utils import (
     classify_window_category,
     copy_private_clipboard,
@@ -58,9 +78,9 @@ from security_utils import (
     safe_error_summary,
     send_text_unicode,
     sign_ipc_payload,
-    verify_executable_integrity,
     verify_file_integrity,
     verify_ipc_packet,
+    verify_whisper_bundle,
 )
 from asr_pipeline import (
     ASREngine,
@@ -110,11 +130,19 @@ sys.stderr = SafeWriter(sys.stderr)
 import requests
 import requests.adapters
 import numpy as np
-import sounddevice as sd
-import scipy.io.wavfile as wav
-import keyboard
+try:
+    import sounddevice as sd
+except (ImportError, OSError):
+    sd = None
+try:
+    import keyboard
+except (ImportError, OSError):
+    keyboard = None
 import pyperclip
-import pystray
+try:
+    import pystray
+except (ImportError, OSError, Exception):
+    pystray = None
 
 from desktop_hud import DesktopHUD
 from smart_cleanup import apply_smart_cleanup
@@ -140,7 +168,7 @@ ACTIVE_MODEL_PATH = resolve_model_path(CONFIG.get("model"))
 
 SAMPLE_RATE = 16000
 CHANNELS = 1
-SERVER_URL = "http://127.0.0.1:8080"
+SERVER_URL = get_whisper_server_url(USER_DATA_DIR, default_port=8080)
 ASR_ENGINE = ASREngine(http_session=HTTP_SESSION, server_url=SERVER_URL, whisper_cli_path=WHISPER_CLI)
 server_process = None
 _hud_ref = None
@@ -196,32 +224,13 @@ _engine_mutex_handle = None
 
 
 def check_single_instance():
-    """Kernel-enforced single instance lock via Windows Named Mutex (immune to cmdline noise)."""
+    """OS-enforced single instance lock (Windows Named Mutex / POSIX flock)."""
     global _engine_mutex_handle
-    try:
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.CreateMutexW(None, False, "Local\\HushFlow_Engine_SingleInstance_V2")
-        last_err = kernel32.GetLastError()
-        if handle and last_err == 183:  # ERROR_ALREADY_EXISTS
-            kernel32.CloseHandle(handle)
-            return False
-        _engine_mutex_handle = handle
-        return True
-    except Exception:
-        current_pid = os.getpid()
-        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
-            try:
-                if proc.info["pid"] == current_pid:
-                    continue
-                cmdline = " ".join(proc.info.get("cmdline") or []).lower()
-                name = (proc.info.get("name") or "").lower()
-                if "python" in name and "whisper_flow.py" in cmdline:
-                    return False
-                if IS_FROZEN and "hushflow" in name and "--engine" in cmdline:
-                    return False
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
-        return True
+    lock = acquire_single_instance_lock("HushFlow_Engine_SingleInstance_V2", USER_DATA_DIR)
+    if lock is None:
+        return False
+    _engine_mutex_handle = lock
+    return True
 
 
 def save_pid():
@@ -241,35 +250,25 @@ atexit.register(cleanup_pid)
 
 
 def is_server_healthy():
-    try:
-        r = HTTP_SESSION.get(f"{SERVER_URL}/health", timeout=0.8)
-        return r.status_code == 200
-    except Exception:
-        try:
-            r = HTTP_SESSION.get(SERVER_URL, timeout=0.8)
-            return r.status_code == 200
-        except Exception:
-            return False
+    return probe_whisper_server(SERVER_URL, timeout=0.8)
 
 
 def ensure_whisper_server():
-    """Start whisper-server.exe in background if not alive, with hardware thread scaling."""
-    global server_process, ACTIVE_MODEL_PATH
+    """Start whisper-server in background if not alive, with hardware thread scaling & port fallback."""
+    global server_process, ACTIVE_MODEL_PATH, SERVER_URL
     ACTIVE_MODEL_PATH = resolve_model_path(CONFIG.get("model"))
     if is_server_healthy():
-        logging.info("Whisper server is already running on port 8080.")
+        logging.info(f"Whisper server is already running at {SERVER_URL}.")
         return True
 
     if not os.path.exists(WHISPER_SERVER) or not os.path.exists(ACTIVE_MODEL_PATH):
         logging.warning(f"whisper-server ({WHISPER_SERVER}) or model ({ACTIVE_MODEL_PATH}) missing. CLI fallback mode.")
         return False
 
-    srv_sha = BUNDLED_BINARY_SHA256.get(os.path.basename(WHISPER_SERVER).lower())
-    if srv_sha:
-        ok_srv, reason_srv = verify_executable_integrity(WHISPER_SERVER, srv_sha)
-        if not ok_srv:
-            logging.error(f"Refusing whisper-server launch due to integrity failure ({reason_srv}).")
-            return False
+    ok_srv, reason_srv = verify_whisper_bundle(WHISPER_SERVER, BUNDLED_BINARY_SHA256, WHISPER_RUNTIME_DLLS)
+    if not ok_srv:
+        logging.error(f"Refusing whisper-server launch due to integrity failure ({reason_srv}).")
+        return False
 
     exp_sha, exp_size = expected_model_integrity(ACTIVE_MODEL_PATH)
     if exp_sha:
@@ -278,12 +277,16 @@ def ensure_whisper_server():
             logging.error(f"Refusing local model load due to integrity failure ({reason_mdl}).")
             return False
 
+    chosen_port = select_available_server_port(USER_DATA_DIR, preferred_port=8080)
+    SERVER_URL = f"http://127.0.0.1:{chosen_port}"
+    ASR_ENGINE.server_url = SERVER_URL
+
     threads = get_hardware_summary().get("opt_threads_num", "4")
     cmd = [
         WHISPER_SERVER,
         "-m", ACTIVE_MODEL_PATH,
         "--host", "127.0.0.1",
-        "--port", "8080",
+        "--port", str(chosen_port),
         "-l", "en",
         "-t", threads,
         "-bo", "1",
@@ -294,17 +297,21 @@ def ensure_whisper_server():
         "-nth", "0.65",
     ]
     try:
-        logging.info(f"Starting in-memory whisper server: {' '.join(cmd)}")
-        creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        logging.info(f"Starting in-memory whisper server on port {chosen_port}: {' '.join(cmd)}")
+        creationflags = get_hidden_creationflags()
         server_log_file = open(SERVER_LOG_FILE, "w", encoding="utf-8")
         harden_path_acl(SERVER_LOG_FILE, is_dir=False)
         server_process = subprocess.Popen(
-            cmd, stdout=server_log_file, stderr=subprocess.STDOUT, creationflags=creationflags
+            cmd,
+            stdout=server_log_file,
+            stderr=subprocess.STDOUT,
+            env=get_subprocess_env(WHISPER_SERVER, (BUNDLE_DIR, INSTALL_DIR)),
+            creationflags=creationflags,
         )
         for _ in range(40):
             time.sleep(0.3)
             if is_server_healthy():
-                logging.info(f"In-memory whisper-server online (PID {server_process.pid})")
+                logging.info(f"In-memory whisper-server online (PID {server_process.pid}, port {chosen_port})")
                 return True
         logging.warning("whisper-server did not respond within timeout. Falling back to CLI.")
         return False
@@ -339,57 +346,25 @@ atexit.register(cleanup_server)
 
 
 def play_beep_async(freq, duration_ms):
-    def _beep():
-        try:
-            winsound.Beep(freq, duration_ms)
-        except Exception:
-            pass
-    threading.Thread(target=_beep, daemon=True).start()
+    play_tone_async(freq, duration_ms)
 
 
 def is_key_pressed(vk):
-    try:
-        return bool(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000)
-    except Exception:
-        return False
+    return is_vk_pressed(vk)
 
 
 def is_hotkey_down():
     """
-    Query Win32 hardware key state for configured Push-to-Talk hotkey.
+    Query hardware key state for configured Push-to-Talk hotkey.
     Supports 'ctrl+alt' (default, also accepts Win+Alt), 'win+alt', and 'right_alt'.
     Ignores while Tab is pressed so Alt+Tab never triggers dictation.
     """
-    try:
-        if is_key_pressed(0x09):  # VK_TAB
-            return False
-
-        alt = is_key_pressed(0x12) or is_key_pressed(0xA4) or is_key_pressed(0xA5)
-        ctrl = is_key_pressed(0x11) or is_key_pressed(0xA2) or is_key_pressed(0xA3)
-        win = is_key_pressed(0x5B) or is_key_pressed(0x5C)
-        r_alt = is_key_pressed(0xA5)
-
-        configured = CONFIG.get("hotkey", "ctrl+alt").lower().strip()
-        if configured == "right_alt":
-            return r_alt and not ctrl and not win
-        if "win" in configured and "alt" in configured:
-            return win and alt
-        return (ctrl and alt) or (win and alt)
-    except Exception:
-        return False
+    return is_hotkey_combo_down(CONFIG.get("hotkey", "ctrl+alt"))
 
 
 def is_toggle_hotkey_down():
     """Checks Hands-Free toggle hotkey [Ctrl + Alt + Space] or [Win + Alt + Space]."""
-    try:
-        if not is_key_pressed(0x20):  # VK_SPACE
-            return False
-        alt = is_key_pressed(0x12) or is_key_pressed(0xA4) or is_key_pressed(0xA5)
-        ctrl = is_key_pressed(0x11) or is_key_pressed(0xA2) or is_key_pressed(0xA3)
-        win = is_key_pressed(0x5B) or is_key_pressed(0x5C)
-        return (ctrl and alt) or (win and alt)
-    except Exception:
-        return False
+    return is_toggle_combo_down()
 
 
 class HotkeyStateController:
@@ -552,16 +527,7 @@ def get_active_window_prompt():
     """Detect foreground window context and combine with custom lexicon terms."""
     global CONFIG
     CONFIG = load_config()
-    title = ""
-    try:
-        hwnd = ctypes.windll.user32.GetForegroundWindow()
-        length = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
-        if length > 0:
-            buf = ctypes.create_unicode_buffer(length + 1)
-            ctypes.windll.user32.GetWindowTextW(hwnd, buf, length + 1)
-            title = buf.value.lower()
-    except Exception:
-        pass
+    title = get_window_title(capture_active_window()).lower()
 
     base_priming = "Clear English speech dictation. Accurate punctuation, technical terminology, and natural phrasing."
     coding_indicators = [
@@ -621,14 +587,7 @@ def paste_text(text, target_hwnd=None):
     if not text:
         return
 
-    start = time.time()
-    while time.time() - start < 0.35:
-        alt = is_key_pressed(0x12) or is_key_pressed(0xA4) or is_key_pressed(0xA5)
-        ctrl = is_key_pressed(0x11) or is_key_pressed(0xA2) or is_key_pressed(0xA3)
-        win = is_key_pressed(0x5B) or is_key_pressed(0x5C)
-        if not (alt or ctrl or win):
-            break
-        time.sleep(0.01)
+    wait_modifiers_released(0.35)
     time.sleep(0.015)
 
     old_clipboard = None
@@ -639,32 +598,20 @@ def paste_text(text, target_hwnd=None):
         except Exception:
             pass
 
-    if target_hwnd and ctypes.windll.user32.IsWindow(target_hwnd):
-        try:
-            fg_hwnd = ctypes.windll.user32.GetForegroundWindow()
-            if fg_hwnd != target_hwnd:
-                cur_thread = ctypes.windll.kernel32.GetCurrentThreadId()
-                target_thread = ctypes.windll.user32.GetWindowThreadProcessId(target_hwnd, None)
-                if cur_thread != target_thread:
-                    ctypes.windll.user32.AttachThreadInput(cur_thread, target_thread, True)
-                    ctypes.windll.user32.SetForegroundWindow(target_hwnd)
-                    ctypes.windll.user32.BringWindowToTop(target_hwnd)
-                    ctypes.windll.user32.AttachThreadInput(cur_thread, target_thread, False)
-                else:
-                    ctypes.windll.user32.SetForegroundWindow(target_hwnd)
-            time.sleep(0.02)
-        except Exception:
-            pass
+    if target_hwnd and restore_window_focus(target_hwnd):
+        time.sleep(0.02)
 
     if use_zero_clip:
-        if not send_text_unicode(text):
+        if IS_WINDOWS and send_text_unicode(text):
+            return
+        if IS_WINDOWS:
             logging.warning("Zero-clipboard SendInput typing failed.")
-        return
+            return
 
     try:
         copy_private_clipboard(text)
         time.sleep(0.02)
-        keyboard.send("ctrl+v")
+        send_paste_shortcut()
         time.sleep(0.03)
     except Exception as e:
         logging.warning(f"Clipboard paste failed: {safe_error_summary(e)}")
@@ -834,6 +781,9 @@ def main():
 
     tray_icon = None
     try:
+        if pystray is None:
+            raise ImportError("pystray unavailable")
+
         def on_quit(icon, item):
             _shutdown_flag.set()
             icon.stop()
@@ -926,7 +876,7 @@ def main():
 
     def _capture_active_target_hwnd():
         try:
-            fg = ctypes.windll.user32.GetForegroundWindow()
+            fg = capture_active_window()
             if fg and (not hud or not hud.hwnd or fg != hud.hwnd):
                 return fg
         except Exception:
@@ -957,6 +907,10 @@ def main():
         s.start()
         return s
 
+    if sd is None:
+        logging.error("PortAudio / sounddevice unavailable; cannot capture microphone audio.")
+        sys.exit(1)
+
     stream = _open_audio_stream()
     temp_wav = os.path.join(USER_DATA_DIR, ".fallback_tmp.wav")
 
@@ -975,10 +929,11 @@ def main():
         with session_lock:
             active_session = sess
 
-    try:
-        keyboard.add_hotkey("ctrl+shift+q", lambda: _shutdown_flag.set())
-    except Exception:
-        pass
+    if keyboard is not None:
+        try:
+            keyboard.add_hotkey("ctrl+shift+q", lambda: _shutdown_flag.set())
+        except Exception:
+            pass
 
     last_hud_watchdog = 0
     try:
@@ -1001,7 +956,7 @@ def main():
 
             hotkey_active = is_hotkey_down()
             toggle_active = is_toggle_hotkey_down()
-            esc_pressed = is_key_pressed(0x1B)
+            esc_pressed = is_escape_pressed()
             pill_action = _pop_pill_action()
 
             action = controller.step(
@@ -1088,22 +1043,15 @@ def main():
                         )
 
                         target_hwnd = _capture_active_target_hwnd() or locked_target_hwnd
-                        target_title = ""
-                        try:
-                            tl = ctypes.windll.user32.GetWindowTextLengthW(target_hwnd)
-                            if tl > 0:
-                                tbuf = ctypes.create_unicode_buffer(tl + 1)
-                                ctypes.windll.user32.GetWindowTextW(target_hwnd, tbuf, tl + 1)
-                                target_title = tbuf.value
-                        except Exception:
-                            pass
+                        target_title = get_window_title(target_hwnd)
 
                         # Strictly honor save_training_audio opt-in: store temp snapshots only in private vault if opted in
                         last_wav_snapshot = None
                         if CONFIG.get("save_training_audio", False):
                             last_wav_snapshot = os.path.join(USER_DATA_DIR, f".hushflow_last_{int(time.time())}.wav")
                             try:
-                                wav.write(last_wav_snapshot, SAMPLE_RATE, audio_data)
+                                with open(last_wav_snapshot, "wb") as wf:
+                                    wf.write(encode_wav_bytes(audio_data, SAMPLE_RATE))
                                 harden_path_acl(last_wav_snapshot, is_dir=False)
                             except Exception:
                                 last_wav_snapshot = None
@@ -1140,9 +1088,7 @@ def main():
                 _safe_tray_update("idle", f"{APP_NAME} — Ready")
 
             # Check QuickFix Hotkey [Alt + Z]
-            is_alt = is_key_pressed(0x12) or is_key_pressed(0xA4) or is_key_pressed(0xA5)
-            is_z = is_key_pressed(0x5A)
-            if is_alt and is_z and not is_recording:
+            if is_quickfix_combo_down() and not is_recording:
                 if last_dictation_event.get("text") and (time.time() - last_dictation_event.get("timestamp", 0) < 15.0):
                     orig_to_fix = last_dictation_event["text"]
                     last_dictation_event["timestamp"] = 0

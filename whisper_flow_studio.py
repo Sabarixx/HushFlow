@@ -18,8 +18,6 @@ import hmac
 import socket
 import threading
 import subprocess
-import ctypes
-import winreg
 from typing import Dict, List, Optional
 
 import psutil
@@ -54,6 +52,18 @@ from app_paths import (
 )
 from asr_pipeline import GROQ_POOL
 from brand_assets import get_app_icon_path, get_app_logo_path
+from platform_compat import (
+    acquire_single_instance_lock,
+    apply_native_window_chrome,
+    bring_window_to_front_by_title,
+    get_detached_creationflags,
+    get_webview_gui,
+    get_whisper_server_url,
+    is_autostart_enabled as _compat_is_autostart_enabled,
+    open_folder_in_file_manager,
+    probe_whisper_server,
+    set_autostart_enabled as _compat_set_autostart_enabled,
+)
 from security_utils import (
     MAX_RULE_COUNT,
     harden_path_acl,
@@ -66,14 +76,15 @@ from security_utils import (
 )
 from studio_ui import build_studio_html
 
+import numpy as np
+
 try:
     import sounddevice as sd
-    import numpy as np
     AUDIO_AVAILABLE = True
-except ImportError:
+except (ImportError, OSError):
+    sd = None
     AUDIO_AVAILABLE = False
 
-SERVER_HEALTH_URL = "http://127.0.0.1:8080/health"
 ENGINE_CTL_PORT = 48766
 
 ensure_initialized()
@@ -81,30 +92,8 @@ install_log_redaction_filter()
 
 
 def _apply_seamless_window_chrome(title: str, icon_path: str):
-    """Apply Windows 11 DWM immersive dark mode, #080a0f caption color, and crisp taskbar .ico."""
-    try:
-        hwnd = ctypes.windll.user32.FindWindowW(None, title)
-        if not hwnd:
-            return
-        dark = ctypes.c_int(1)
-        caption_bgr = ctypes.c_int(0x00221713)  # #131722 in BGR COLORREF
-        border_bgr = ctypes.c_int(0x00443027)   # #273044 in BGR
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), 4)
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption_bgr), 4)
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(border_bgr), 4)
-
-        if icon_path and os.path.exists(icon_path):
-            IMAGE_ICON = 1
-            LR_LOADFROMFILE = 0x0010
-            WM_SETICON = 0x0080
-            h_big = ctypes.windll.user32.LoadImageW(0, icon_path, IMAGE_ICON, 48, 48, LR_LOADFROMFILE)
-            h_small = ctypes.windll.user32.LoadImageW(0, icon_path, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
-            if h_big:
-                ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, 1, h_big)
-            if h_small:
-                ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, 0, h_small)
-    except Exception:
-        pass
+    """Apply dark native caption and crisp app icon where supported."""
+    apply_native_window_chrome(title, icon_path=icon_path, is_hwnd=False)
 
 
 def send_engine_command(cmd: str):
@@ -118,61 +107,24 @@ def send_engine_command(cmd: str):
 
 
 def is_autostart_enabled() -> bool:
-    try:
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_READ
-        ) as k:
-            winreg.QueryValueEx(k, APP_NAME)
-            return True
-    except FileNotFoundError:
-        return False
-    except Exception:
-        return False
+    return _compat_is_autostart_enabled(APP_NAME)
 
 
 def set_autostart_enabled(enabled: bool) -> bool:
-    """Manage HKCU Run entry and remove any legacy Startup folder prototype shortcuts."""
-    legacy_startup = os.path.join(
-        os.environ.get("APPDATA", ""),
-        r"Microsoft\Windows\Start Menu\Programs\Startup\WhisperFlow.lnk",
-    )
-    if os.path.exists(legacy_startup):
-        try:
-            os.remove(legacy_startup)
-        except Exception:
-            pass
-
-    key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as k:
-            if enabled:
-                if IS_FROZEN:
-                    cmd = f'"{sys.executable}" --engine'
-                else:
-                    pyw = sys.executable.replace("python.exe", "pythonw.exe")
-                    if not os.path.exists(pyw):
-                        pyw = sys.executable
-                    engine_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "whisper_flow.py")
-                    cmd = f'"{pyw}" "{engine_script}"'
-                winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, cmd)
-            else:
-                try:
-                    winreg.DeleteValue(k, APP_NAME)
-                except FileNotFoundError:
-                    pass
-        return True
-    except Exception:
-        return False
+    """Manage cross-platform user-session autostart entry cleanly."""
+    if IS_FROZEN:
+        launch_args = [sys.executable, "--engine"]
+    else:
+        pyw = sys.executable.replace("python.exe", "pythonw.exe")
+        if not os.path.exists(pyw):
+            pyw = sys.executable
+        engine_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "whisper_flow.py")
+        launch_args = [pyw, engine_script]
+    return _compat_set_autostart_enabled(APP_NAME, bool(enabled), launch_args)
 
 
 def check_engine_running() -> (bool, List[int]):
-    server_ok = False
-    try:
-        r = requests.get(SERVER_HEALTH_URL, timeout=0.5)
-        if r.status_code == 200:
-            server_ok = True
-    except Exception:
-        server_ok = False
+    server_ok = probe_whisper_server(get_whisper_server_url(USER_DATA_DIR), timeout=0.5)
 
     pids = []
     for p in psutil.process_iter(["pid", "name", "cmdline"]):
@@ -326,7 +278,7 @@ class StudioBridge:
                 subprocess.Popen(
                     [sys.executable, "--engine"],
                     cwd=INSTALL_DIR,
-                    creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+                    creationflags=get_detached_creationflags(),
                 )
             else:
                 script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "whisper_flow.py")
@@ -336,7 +288,7 @@ class StudioBridge:
                 subprocess.Popen(
                     [pythonw, script_path],
                     cwd=os.path.dirname(os.path.abspath(__file__)),
-                    creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+                    creationflags=get_detached_creationflags(),
                 )
             for _ in range(18):
                 time.sleep(0.25)
@@ -457,7 +409,8 @@ class StudioBridge:
             return self.get_snapshot()
         key = canonical_model_key(model_key)
         if is_cloud_model(key):
-            return self.get_snapshot()
+            fb_key = canonical_model_key(load_config().get("local_fallback_model", "small.en-q5_1"))
+            key = "small.en-q5_1" if is_cloud_model(fb_key) else fb_key
         meta = MODEL_REGISTRY[key]
         url = (meta.get("url") or "").strip()
         if not url.startswith("https://"):
@@ -502,7 +455,9 @@ class StudioBridge:
             harden_path_acl(dest_path, is_dir=False, force=True)
             self._eval_js("window.onModelProgress && window.onModelProgress(1.0, 'Model downloaded and SHA-256 verified.')")
             cfg = load_config()
-            cfg["model"] = key
+            cfg["local_fallback_model"] = key
+            if not (is_cloud_model(cfg.get("model")) and get_groq_api_key(cfg)):
+                cfg["model"] = key
             save_config(cfg)
             send_engine_command("reload_config")
         except Exception as e:
@@ -527,10 +482,7 @@ class StudioBridge:
         return self.get_snapshot()
 
     def open_data_folder(self):
-        try:
-            os.startfile(USER_DATA_DIR)
-        except Exception:
-            pass
+        open_folder_in_file_manager(USER_DATA_DIR)
 
     def open_quickfix(self):
         if IS_FROZEN:
@@ -555,9 +507,7 @@ class StudioBridge:
             try:
                 self._window.show()
                 self._window.restore()
-                hwnd = ctypes.windll.user32.FindWindowW(None, APP_NAME)
-                if hwnd:
-                    ctypes.windll.user32.SetForegroundWindow(hwnd)
+                bring_window_to_front_by_title(APP_NAME)
                 self._eval_js(f"window.onEngineStatePush && window.onEngineStatePush({json.dumps(self.get_snapshot())})")
             except Exception:
                 pass
@@ -655,18 +605,16 @@ _studio_mutex_handle = None
 
 def main():
     global _studio_mutex_handle
-    try:
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.CreateMutexW(None, False, "Local\\HushFlow_Studio_SingleInstance_V2")
-        if handle and kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
-            kernel32.CloseHandle(handle)
+    lock = acquire_single_instance_lock("HushFlow_Studio_SingleInstance_V2", USER_DATA_DIR)
+    if lock is None:
+        try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.sendto(sign_ipc_payload({"type": "show_studio"}, USER_DATA_DIR), ("127.0.0.1", STUDIO_IPC_PORT))
             sock.close()
-            sys.exit(0)
-        _studio_mutex_handle = handle
-    except Exception:
-        pass
+        except Exception:
+            pass
+        sys.exit(0)
+    _studio_mutex_handle = lock
 
     bridge = StudioBridge()
     html = build_studio_html(_load_logo_data_uri())
@@ -701,12 +649,15 @@ def main():
     window.events.closing += _on_closing
     bridge._start_background_workers()
 
-    webview.start(
-        gui="edgechromium",
-        icon=ico_path if os.path.exists(ico_path) else None,
-        private_mode=True,
-        debug=False,
-    )
+    gui_backend = get_webview_gui()
+    webview_kwargs = {
+        "icon": ico_path if os.path.exists(ico_path) else None,
+        "private_mode": True,
+        "debug": False,
+    }
+    if gui_backend:
+        webview_kwargs["gui"] = gui_backend
+    webview.start(**webview_kwargs)
 
 
 if __name__ == "__main__":

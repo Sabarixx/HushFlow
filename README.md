@@ -13,12 +13,12 @@
 
 <br/>
 
-<a href="https://github.com/sabarixx/HushFlow/archive/refs/heads/main.zip">
-  <img src="https://img.shields.io/badge/%E2%9E%A4%20DOWNLOAD%20HUSHFLOW%20(LATEST%20ZIP)-22c55e?style=for-the-badge&logo=windows&logoColor=white" height="44" alt="Download HushFlow"/>
+<a href="https://github.com/Sabarixx/HushFlow/releases/latest/download/HushFlow-Setup.exe">
+  <img src="https://img.shields.io/badge/%E2%9E%A4%20DOWNLOAD%20HUSHFLOW%20(.EXE%20INSTALLER)-22c55e?style=for-the-badge&logo=windows&logoColor=white" height="44" alt="Download HushFlow Installer"/>
 </a>
 &nbsp;&nbsp;
-<a href="#-quick-start-1-click-installation">
-  <img src="https://img.shields.io/badge/%E2%9A%A1%201--CLICK%20SETUP%20GUIDE-3b82f6?style=for-the-badge&logo=powershell&logoColor=white" height="44" alt="Setup Guide"/>
+<a href="https://github.com/Sabarixx/HushFlow/releases/latest">
+  <img src="https://img.shields.io/badge/%E2%9A%A1%20ALL%20RELEASES%20%26%20CHECKSUMS-3b82f6?style=for-the-badge&logo=github&logoColor=white" height="44" alt="Releases and Checksums"/>
 </a>
 
 <br/><br/>
@@ -29,7 +29,7 @@
 
 ---
 
-### 🌟 Key Highlights & v2.0 Architecture
+### 🌟 Key Highlights & v2.2 Architecture
 
 <table>
   <tr>
@@ -39,7 +39,7 @@
     </td>
     <td width="50%" valign="top">
       <h4>🛡️ 100% Air-Gapped Privacy & Safety</h4>
-      <p>Audio is captured directly to an in-memory buffer, transcribed locally at <code>127.0.0.1:8080</code>, and wiped immediately. <b>Non-destructive clipboard protection</b> restores your copied passwords and code snippets after pasting.</p>
+      <p>Audio is captured directly to an in-memory buffer, transcribed locally at loopback <code>127.0.0.1</code>, and wiped immediately. <b>Non-destructive clipboard protection</b> restores your copied passwords and code snippets after pasting.</p>
     </td>
   </tr>
   <tr>
@@ -121,7 +121,7 @@ flowchart TD
 
     subgraph Inference ["Local Neural Inference"]
         Debounce -->|On Release / Stop| RAMBuffer["⚡ In-Memory WAV (io.BytesIO - 0 Disk I/O)"]
-        RAMBuffer --> Server["🚀 whisper-server.exe (127.0.0.1:8080)"]
+        RAMBuffer --> Server["🚀 whisper-server.exe (127.0.0.1)"]
         Server --> Raw["📝 Raw Transcript (Multi-Sentence Safe -nth 0.65)"]
     end
 
@@ -146,25 +146,28 @@ flowchart TD
 
 ## 🚀 Quick Start (Installation)
 
-### Option 1: Standalone Windows Installer (Recommended for End Users)
+### Option 1: 1-Click Windows Installer (Recommended for All Users)
 
-1. Run **`HushFlow-Setup-2.1.0.exe`** (built via `packaging/build_installer.ps1` + Inno Setup 6).
-   - Installs standalone `HushFlow.exe` into `%LocalAppData%\Programs\HushFlow\` (no Python installation or CMD windows required).
-   - Registers **HushFlow** in Windows **Settings &rarr; Installed Apps** with clean uninstaller and Desktop / Start Menu shortcuts.
-   - Opens a 3-step onboarding wizard to verify privacy preferences, calibrate your microphone, and fetch the GGML speech model if not yet cached.
-2. Hold **`Ctrl + Alt`** (or `Right Alt` / `Win + Alt` in Settings) anywhere in Windows &rarr; speak &rarr; release &rarr; your dictation is instantly typed!
+1. Click [**Download HushFlow (`.exe` Installer)**](https://github.com/Sabarixx/HushFlow/releases/latest/download/HushFlow-Setup.exe) (no Python, terminal, ZIP extraction, or `requirements.txt` needed).
+2. Double-click **`HushFlow-Setup.exe`**:
+   - If Windows SmartScreen appears before code signing is active, click **More info &rarr; Run anyway** (you can verify the file hash against `CHECKSUMS.txt` and GitHub CI Build Provenance on the [Releases page](https://github.com/Sabarixx/HushFlow/releases/latest)).
+   - Installs standalone `HushFlow.exe` into `%LocalAppData%\Programs\HushFlow\` with no admin prompt, automatically ensures Edge WebView2 Runtime on Windows 10 if needed, creates Desktop &amp; Start Menu shortcuts, and **launches HushFlow Studio automatically**.
+3. On first launch, paste an optional Groq API key for ~150 ms cloud speed or click once inside Studio to download the 190 MB offline `small.en-q5_1` model.
+4. Hold **`Ctrl + Alt`** (or `Right Alt` / `Win + Alt` in Settings) anywhere in Windows &rarr; speak &rarr; release &rarr; your dictation is typed!
 
-### Option 2: Automated Developer / Source Setup
+### Option 2: Build or Run From Source (Developers Only)
 
-1. [**Download HushFlow ZIP**](https://github.com/sabarixx/HushFlow/archive/refs/heads/main.zip) or clone: `git clone https://github.com/Sabarixx/HushFlow.git`
-2. Double-click **`install.bat`** (validates Python 3.10+, installs dependencies from `requirements.txt`, generates crisp assets, and opens **HushFlow Studio**).
+1. Clone the repository: `git clone https://github.com/Sabarixx/HushFlow.git`
+2. Double-click **`install.bat`** (requires Python 3.10+, installs dependencies from `requirements.txt`, and launches **HushFlow Studio**).
 
-### Option 3: Build Standalone Executable & Installer Yourself
+### Option 3: Build the 1-Click `.exe` Installer Locally
 
 ```powershell
-# Builds dist\HushFlow\HushFlow.exe and dist\HushFlow-Setup-2.1.0.exe (+ CHECKSUMS.txt)
+# Builds dist\HushFlow\HushFlow.exe, dist\HushFlow-Setup-2.2.0.exe, dist\HushFlow-Setup.exe & CHECKSUMS.txt
 powershell -ExecutionPolicy Bypass -File packaging\build_installer.ps1
 ```
+
+> **Operating System Support:** Windows 10 &amp; Windows 11 (x64) are fully supported today via the 1-click `.exe` installer. Core OS abstractions (`platform_compat.py`) are in place for upcoming macOS (`.dmg`) and Linux (`.AppImage`/`.deb`) releases.
 
 ---
 

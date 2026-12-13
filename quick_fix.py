@@ -29,6 +29,13 @@ from app_paths import (
     ensure_initialized,
 )
 from brand_assets import get_app_icon_path
+from platform_compat import (
+    IS_WINDOWS,
+    apply_native_window_chrome,
+    restore_window_focus,
+    send_paste_shortcut,
+    send_undo_shortcut,
+)
 from security_utils import (
     MAX_RULE_COUNT,
     copy_private_clipboard,
@@ -42,13 +49,12 @@ ensure_initialized()
 
 
 def _set_dark_titlebar(window):
+    if not IS_WINDOWS:
+        return
     try:
         window.update_idletasks()
         hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
-        dark = ctypes.c_int(1)
-        caption_bgr = ctypes.c_int(0x00221713)  # #131722 in BGR
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), 4)
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption_bgr), 4)
+        apply_native_window_chrome(hwnd, is_hwnd=True)
     except Exception:
         pass
 
@@ -158,9 +164,8 @@ def record_correction_and_learn(last_event: dict, corrected_text: str, config_pa
         save_config(cfg)
 
     # Replace pasted text in user's active window
-    if target_hwnd and ctypes.windll.user32.IsWindow(target_hwnd):
+    if target_hwnd and restore_window_focus(target_hwnd):
         try:
-            import keyboard
             import pyperclip
 
             use_zero_clip = bool(cfg.get("zero_clipboard_typing", False))
@@ -171,26 +176,16 @@ def record_correction_and_learn(last_event: dict, corrected_text: str, config_pa
                 except Exception:
                     pass
 
-            cur_thread = ctypes.windll.kernel32.GetCurrentThreadId()
-            target_thread = ctypes.windll.user32.GetWindowThreadProcessId(target_hwnd, None)
-            if cur_thread != target_thread:
-                ctypes.windll.user32.AttachThreadInput(cur_thread, target_thread, True)
-                ctypes.windll.user32.SetForegroundWindow(target_hwnd)
-                ctypes.windll.user32.BringWindowToTop(target_hwnd)
-                ctypes.windll.user32.AttachThreadInput(cur_thread, target_thread, False)
-            else:
-                ctypes.windll.user32.SetForegroundWindow(target_hwnd)
             time.sleep(0.08)
-
-            keyboard.send("ctrl+z")
+            send_undo_shortcut()
             time.sleep(0.06)
 
-            if use_zero_clip:
+            if use_zero_clip and IS_WINDOWS:
                 send_text_unicode(corrected_text)
             else:
                 copy_private_clipboard(corrected_text)
                 time.sleep(0.04)
-                keyboard.send("ctrl+v")
+                send_paste_shortcut()
 
                 def _restore():
                     try:

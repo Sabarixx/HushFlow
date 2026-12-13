@@ -20,6 +20,10 @@ datas = ctk_datas + wv_datas + pn_datas + cl_datas + gq_datas + [
 binaries = wv_bins + pn_bins + cl_bins + gq_bins + [
     (os.path.join(ROOT_DIR, "bin", "whisper-server.exe"), "bin"),
     (os.path.join(ROOT_DIR, "bin", "whisper-cli.exe"), "bin"),
+    (os.path.join(ROOT_DIR, "bin", "whisper.dll"), "bin"),
+    (os.path.join(ROOT_DIR, "bin", "ggml.dll"), "bin"),
+    (os.path.join(ROOT_DIR, "bin", "ggml-cpu.dll"), "bin"),
+    (os.path.join(ROOT_DIR, "bin", "ggml-base.dll"), "bin"),
 ]
 
 hiddenimports = list(
@@ -29,6 +33,7 @@ hiddenimports = list(
         + cl_hidden
         + gq_hidden
         + [
+            "platform_compat",
             "asr_pipeline",
             "security_utils",
             "groq",
@@ -68,7 +73,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["matplotlib", "pandas", "pytest", "torch", "transformers"],
+    excludes=["matplotlib", "pandas", "pytest", "scipy", "torch", "transformers"],
     noarchive=False,
 )
 

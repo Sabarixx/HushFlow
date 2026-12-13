@@ -1,0 +1,67 @@
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: pip install -r requirements.txt pytest
+      - run: pytest -v -k "not test_live_server_inference" test_whisper_flow_suite.py
+
+  build-release:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install Python build dependencies
+        run: pip install -r requirements.txt pyinstaller
+      - name: Install Inno Setup 6
+        run: choco install innosetup -y --no-progress
+      - name: Verify release tag matches APP_VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tagVer = "${{ github.ref_name }}".TrimStart('v')
+          $appVer = (python -c "import app_paths; print(app_paths.APP_VERSION)").Trim()
+          if ($tagVer -ne $appVer) {
+            throw "Git tag v$tagVer does not match app_paths.APP_VERSION ($appVer)."
+          }
+      - name: Build 1-Click Windows Installer
+        shell: pwsh
+        run: .\packaging\build_installer.ps1
+      - name: Smoke-test packaged HushFlow.exe
+        shell: pwsh
+        run: |
+          $exe = "dist\HushFlow\HushFlow.exe"
+          if (-not (Test-Path $exe)) { throw "Missing $exe" }
+          $p = Start-Process -FilePath $exe -ArgumentList "--stop" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "HushFlow.exe --stop returned exit code $($p.ExitCode)" }
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'dist/HushFlow-Setup*.exe'
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/HushFlow-Setup.exe
+            dist/HushFlow-Setup-*.exe
+            dist/CHECKSUMS.txt
