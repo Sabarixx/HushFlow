@@ -17,6 +17,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from app_paths import load_config, save_config
 from platform_compat import IS_WINDOWS, get_screen_work_area_bounds
+from ui.hud_base import AbstractHUD
 
 if IS_WINDOWS:
     from ctypes import wintypes
@@ -74,7 +75,7 @@ def get_screen_work_area():
     return get_screen_work_area_bounds()
 
 
-class DesktopHUD:
+class DesktopHUD(AbstractHUD):
     def __init__(self, config_path=None, visible=True, on_finish=None, on_cancel=None):
         self.config_path = config_path
         self.visible = visible

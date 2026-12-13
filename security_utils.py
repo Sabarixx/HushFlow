@@ -24,10 +24,22 @@ import threading
 import time
 from typing import Any, Dict, Optional, Sequence, Tuple
 
+from core.constants import (
+    ALLOWED_CLEANUP_LEVELS,
+    ALLOWED_HOTKEYS,
+    CRYPTPROTECT_UI_FORBIDDEN,
+    DPAPI_PREFIX,
+    MAX_AUDIO_WAV_BYTES,
+    MAX_IPC_BYTES,
+    MAX_RULE_COUNT,
+    MAX_RULE_LEN,
+    POSIX_SECRET_PREFIX,
+)
 from platform_compat import (
     IS_WINDOWS,
     get_user_data_dir,
     harden_posix_permissions,
+    posix_copy_clipboard,
     posix_protect_bytes,
     posix_unprotect_bytes,
 )
@@ -47,16 +59,6 @@ except ImportError:
     win32api = None
     win32security = None
     _WIN32_ACL_AVAILABLE = False
-
-DPAPI_PREFIX = "dpapi:v1:"
-POSIX_SECRET_PREFIX = "posix:v1:"
-CRYPTPROTECT_UI_FORBIDDEN = 0x01
-MAX_IPC_BYTES = 32768
-MAX_RULE_COUNT = 500
-MAX_RULE_LEN = 120
-MAX_AUDIO_WAV_BYTES = 24 * 1024 * 1024
-ALLOWED_HOTKEYS = {"ctrl+alt", "win+alt", "right_alt"}
-ALLOWED_CLEANUP_LEVELS = {"none", "light", "medium", "high"}
 
 _REDACTION_PATTERNS = (
     (re.compile(r"\bgsk_[A-Za-z0-9_-]{6,}\b"), "gsk_[REDACTED]"),
@@ -606,16 +608,10 @@ def verify_file_integrity(
 def copy_private_clipboard(text: str, retries: int = 6) -> bool:
     """
     Place text onto clipboard alongside Windows privacy exclusion formats
-    (or pyperclip fallback on POSIX).
+    (or native Wayland/X11/macOS/pyperclip fallback on POSIX).
     """
     if not IS_WINDOWS:
-        try:
-            import pyperclip
-
-            pyperclip.copy(text or "")
-            return True
-        except Exception:
-            return False
+        return posix_copy_clipboard(text)
 
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32

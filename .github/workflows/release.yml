@@ -20,6 +20,7 @@ jobs:
         with:
           python-version: '3.13'
       - run: pip install -r requirements.txt pytest
+      - run: pytest -v tests/test_unit_mocked.py
       - run: pytest -v -k "not test_live_server_inference" test_whisper_flow_suite.py
 
   build-release:

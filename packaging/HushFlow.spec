@@ -14,6 +14,9 @@ ctk_datas = collect_data_files("customtkinter")
 datas = ctk_datas + wv_datas + pn_datas + cl_datas + gq_datas + [
     (os.path.join(ROOT_DIR, "assets", "hushflow.ico"), "assets"),
     (os.path.join(ROOT_DIR, "assets", "hushflow_logo.png"), "assets"),
+    (os.path.join(ROOT_DIR, "studio_ui", "styles.css"), "studio_ui"),
+    (os.path.join(ROOT_DIR, "studio_ui", "body.html"), "studio_ui"),
+    (os.path.join(ROOT_DIR, "studio_ui", "app.js"), "studio_ui"),
     (os.path.join(ROOT_DIR, "whisper_flow.ico"), "."),
 ]
 
@@ -33,6 +36,20 @@ hiddenimports = list(
         + cl_hidden
         + gq_hidden
         + [
+            "core",
+            "core.constants",
+            "core.config",
+            "core.logging_utils",
+            "cleanup",
+            "cleanup.rules",
+            "cleanup.retraction",
+            "cleanup.engine",
+            "engine",
+            "engine.hotkeys",
+            "studio_ui",
+            "studio_ui.builder",
+            "ui",
+            "ui.hud_base",
             "platform_compat",
             "asr_pipeline",
             "security_utils",

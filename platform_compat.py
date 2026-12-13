@@ -220,25 +220,44 @@ def get_whisper_server_url(user_data_dir: str, default_port: int = 8080) -> str:
     return f"http://127.0.0.1:{port}"
 
 
-def probe_whisper_server(base_url: str, timeout: float = 0.8) -> bool:
-    """Confirm a live local HushFlow whisper-server instance (avoiding false positives on port 8080)."""
+def is_whisper_server_process_running() -> bool:
+    """Return True if a local whisper-server binary process is currently active."""
     try:
         import psutil
+
+        for proc in psutil.process_iter(["name"]):
+            if "whisper-server" in (proc.info.get("name") or "").lower():
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def probe_whisper_server(base_url: str, timeout: float = 0.8) -> bool:
+    """
+    Confirm a live local HushFlow whisper-server instance.
+    Requires both HTTP 200 /health AND active whisper-server process ownership
+    (or cpp-httplib/whisper server identification) so unrelated apps on port 8080
+    never trigger false positives.
+    """
+    try:
         import requests
 
         resp = requests.get(f"{base_url.rstrip('/')}/health", timeout=timeout)
         if resp.status_code != 200:
             return False
+        server_hdr = (resp.headers.get("server") or "").lower()
+        if "whisper" in server_hdr or "cpp-httplib" in server_hdr:
+            return True
+        if not is_whisper_server_process_running():
+            return False
         try:
             body = resp.json()
-            if isinstance(body, dict) and str(body.get("status", "")).lower() == "ok":
-                return True
+            if isinstance(body, dict) and "status" in body:
+                return str(body.get("status", "")).lower() == "ok"
         except Exception:
             pass
-        for proc in psutil.process_iter(["name"]):
-            if "whisper-server" in (proc.info.get("name") or "").lower():
-                return True
-        return False
+        return True
     except Exception:
         return False
 
@@ -689,6 +708,38 @@ def play_tone_async(freq_hz: int, duration_ms: int) -> None:
     threading.Thread(target=_beep, daemon=True).start()
 
 
+def is_wayland_session() -> bool:
+    return IS_LINUX and (
+        os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+        or bool(os.environ.get("WAYLAND_DISPLAY"))
+    )
+
+
+def posix_copy_clipboard(text: str) -> bool:
+    """Copy text cleanly on macOS (pbcopy) and Linux (wl-copy / xclip / xsel / pyperclip)."""
+    payload = (text or "").encode("utf-8")
+    try:
+        if IS_MACOS and shutil.which("pbcopy"):
+            subprocess.run(["pbcopy"], input=payload, timeout=1.5, check=True)
+            return True
+        if IS_LINUX:
+            if is_wayland_session() and shutil.which("wl-copy"):
+                subprocess.run(["wl-copy"], input=payload, timeout=1.5, check=True)
+                return True
+            if shutil.which("xclip"):
+                subprocess.run(["xclip", "-selection", "clipboard"], input=payload, timeout=1.5, check=True)
+                return True
+            if shutil.which("xsel"):
+                subprocess.run(["xsel", "--clipboard", "--input"], input=payload, timeout=1.5, check=True)
+                return True
+        import pyperclip
+
+        pyperclip.copy(text or "")
+        return True
+    except Exception:
+        return False
+
+
 def send_paste_shortcut() -> bool:
     try:
         if IS_MACOS:
@@ -698,9 +749,13 @@ def send_paste_shortcut() -> bool:
                 check=False,
             )
             return True
-        if IS_LINUX and shutil.which("xdotool"):
-            subprocess.run(["xdotool", "key", "ctrl+v"], timeout=1.0, check=False)
-            return True
+        if IS_LINUX:
+            if is_wayland_session() and shutil.which("wtype"):
+                subprocess.run(["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"], timeout=1.0, check=False)
+                return True
+            if shutil.which("xdotool"):
+                subprocess.run(["xdotool", "key", "ctrl+v"], timeout=1.0, check=False)
+                return True
         import keyboard
 
         keyboard.send("ctrl+v")
@@ -719,9 +774,13 @@ def send_undo_shortcut() -> bool:
                 check=False,
             )
             return True
-        if IS_LINUX and shutil.which("xdotool"):
-            subprocess.run(["xdotool", "key", "ctrl+z"], timeout=1.0, check=False)
-            return True
+        if IS_LINUX:
+            if is_wayland_session() and shutil.which("wtype"):
+                subprocess.run(["wtype", "-M", "ctrl", "-k", "z", "-m", "ctrl"], timeout=1.0, check=False)
+                return True
+            if shutil.which("xdotool"):
+                subprocess.run(["xdotool", "key", "ctrl+z"], timeout=1.0, check=False)
+                return True
         import keyboard
 
         keyboard.send("ctrl+z")

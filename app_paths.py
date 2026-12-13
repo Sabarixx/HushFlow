@@ -11,6 +11,22 @@ from typing import Dict, List, Optional, Tuple
 
 import psutil
 
+from core.config import ConfigStore, ModelIntegrityCache
+from core.constants import (
+    APP_NAME,
+    APP_PUBLISHER,
+    APP_TAGLINE,
+    APP_VERSION,
+    BUNDLED_BINARY_SHA256,
+    DEFAULT_CONFIG,
+    DEFAULT_WHISPER_PORT,
+    ENGINE_CTL_PORT,
+    MODEL_ALIASES,
+    MODEL_REGISTRY,
+    REPO_URL,
+    STUDIO_IPC_PORT,
+    WHISPER_RUNTIME_DLLS,
+)
 from platform_compat import IS_WINDOWS, get_os_display_name, get_user_data_dir
 from security_utils import (
     atomic_write_text,
@@ -19,15 +35,8 @@ from security_utils import (
     is_dpapi_protected,
     protect_string,
     unprotect_string,
+    verify_file_integrity,
 )
-
-APP_NAME = "HushFlow"
-APP_VERSION = "2.2.0"
-APP_PUBLISHER = "HushFlow"
-APP_TAGLINE = "Ultra-Fast Voice Dictation (Cloud Turbo + Local Fallback)"
-REPO_URL = "https://github.com/Sabarixx/HushFlow"
-
-STUDIO_IPC_PORT = 48765
 
 IS_FROZEN = getattr(sys, "frozen", False)
 SOURCE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -44,117 +53,10 @@ TRAINING_MANIFEST = os.path.join(VAULT_DIR, "training_manifest.csv")
 LOGS_DIR = os.path.join(USER_DATA_DIR, "logs")
 MAIN_LOG_FILE = os.path.join(LOGS_DIR, "hushflow.log")
 SERVER_LOG_FILE = os.path.join(LOGS_DIR, "whisper_server.log")
+EVENTS_LOG_FILE = os.path.join(LOGS_DIR, "events.jsonl")
 PID_FILE = os.path.join(USER_DATA_DIR, "hushflow.pid")
 
-MODEL_REGISTRY = {
-    "groq-whisper-large-v3-turbo": {
-        "backend": "groq",
-        "api_model": "whisper-large-v3-turbo",
-        "filename": "",
-        "label": "Groq Whisper Large v3 Turbo (Cloud • Ultra-Fast)",
-        "size_mb": 0,
-        "ram_mb": "Cloud ~150 ms",
-        "url": "",
-    },
-    "groq-whisper-large-v3": {
-        "backend": "groq",
-        "api_model": "whisper-large-v3",
-        "filename": "",
-        "label": "Groq Whisper Large v3 (Cloud • Max Accuracy)",
-        "size_mb": 0,
-        "ram_mb": "Cloud ~250 ms",
-        "url": "",
-    },
-    "small.en-q5_1": {
-        "backend": "local",
-        "filename": "ggml-small.en-q5_1.bin",
-        "label": "Small English (Local Offline)",
-        "size_mb": 190,
-        "size_bytes": 190098681,
-        "sha256": "bfdff4894dcb76bbf647d56263ea2a96645423f1669176f4844a1bf8e478ad30",
-        "ram_mb": "~190 MB",
-        "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en-q5_1.bin",
-    },
-    "large-v3-turbo": {
-        "backend": "local",
-        "filename": "ggml-large-v3-turbo-q5_0.bin",
-        "label": "Large v3 Turbo (Local Offline)",
-        "size_mb": 574,
-        "size_bytes": 574041195,
-        "sha256": "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
-        "ram_mb": "~574 MB",
-        "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
-    },
-    "base.en": {
-        "backend": "local",
-        "filename": "ggml-base.en.bin",
-        "label": "Base English (Local Ultra-Light)",
-        "size_mb": 148,
-        "size_bytes": 147964211,
-        "sha256": "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002",
-        "ram_mb": "~148 MB",
-        "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin",
-    },
-}
-
-BUNDLED_BINARY_SHA256 = {
-    "whisper-server.exe": "3dcfe9aa94e53e98d9a8d8584b78dc8e6c921269fbc8a4f17b17b915a752775c",
-    "whisper-cli.exe": "e0edcaf6b84f4faf89d6a170e5ea88940d876fe7d2069255926677b4882ad11c",
-    "whisper.dll": "d4f9fb812680755429cb67e256eb73bdd1c2f22389ef95851a2684503ff7236c",
-    "ggml.dll": "84ae490e0689768273e3a4c5eeec7c8bd009070563f93c648d4c09f8fb7b315a",
-    "ggml-cpu.dll": "8865ad343103076f62d45ba5435d0ac13674000019d3845d2a4b5e6c236efa8a",
-    "ggml-base.dll": "d67d6bd4af1801d7c5d6feda38b1ac401c39975815ac18ee29b12b448ee41d36",
-}
-
-WHISPER_RUNTIME_DLLS = (
-    "whisper.dll",
-    "ggml.dll",
-    "ggml-cpu.dll",
-    "ggml-base.dll",
-)
-
-MODEL_ALIASES = {
-    "groq": "groq-whisper-large-v3-turbo",
-    "groq-turbo": "groq-whisper-large-v3-turbo",
-    "whisper-large-v3-turbo": "groq-whisper-large-v3-turbo",
-    "groq-whisper-large-v3-turbo": "groq-whisper-large-v3-turbo",
-    "groq-whisper-large-v3": "groq-whisper-large-v3",
-    "whisper-large-v3": "groq-whisper-large-v3",
-    "small": "small.en-q5_1",
-    "small.en": "small.en-q5_1",
-    "small.en-q5_1": "small.en-q5_1",
-    "large": "large-v3-turbo",
-    "large-v3": "large-v3-turbo",
-    "large-v3-turbo": "large-v3-turbo",
-    "base": "base.en",
-    "base.en": "base.en",
-}
-
-DEFAULT_CONFIG = {
-    "cleanup_level": "medium",
-    "model": "groq-whisper-large-v3-turbo",
-    "local_fallback_model": "small.en-q5_1",
-    "groq_api_key": "",
-    "language": "en",
-    "streaming_vad_enabled": True,
-    "hud_visible": True,
-    "hotkey": "ctrl+alt",
-    "toggle_hotkey": "ctrl+alt+space",
-    "double_tap_lock": True,
-    "hands_free_toggle_enabled": True,
-    "dock_y": 360,
-    "mic_device": None,
-    "save_training_audio": False,
-    "zero_clipboard_typing": False,
-    "onboarding_completed": False,
-    "custom_vocabulary": [
-        "HushFlow",
-        "PowerShell",
-        "FastAPI",
-        "Python",
-    ],
-    "word_replacements": {},
-}
+MODEL_INTEGRITY_CACHE = ModelIntegrityCache()
 
 
 def get_resource_path(*parts: str) -> str:
@@ -235,8 +137,14 @@ def get_model_search_dirs() -> List[str]:
     return unique
 
 
+def verify_model_ready(model_path: str) -> bool:
+    """Verify local GGML model exists, is non-empty, and passes cached SHA-256 + byte-size integrity."""
+    exp_sha, exp_size = expected_model_integrity(model_path)
+    return MODEL_INTEGRITY_CACHE.verify(model_path, exp_sha, exp_size, verify_file_integrity)
+
+
 def resolve_model_path(model_name: Optional[str] = None, fallback_any: bool = True) -> str:
-    """Locate the local GGML model binary on disk, or return the target destination inside MODELS_DIR."""
+    """Locate a valid local GGML model binary on disk, or return the target destination inside MODELS_DIR."""
     key = canonical_model_key(model_name)
     if is_cloud_model(key):
         key = canonical_model_key("small.en-q5_1")
@@ -245,7 +153,7 @@ def resolve_model_path(model_name: Optional[str] = None, fallback_any: bool = Tr
 
     for d in search_dirs:
         candidate = os.path.join(d, target_filename)
-        if os.path.exists(candidate):
+        if verify_model_ready(candidate):
             return candidate
 
     if fallback_any:
@@ -254,7 +162,7 @@ def resolve_model_path(model_name: Optional[str] = None, fallback_any: bool = Tr
                 if not meta.get("filename"):
                     continue
                 candidate = os.path.join(d, meta["filename"])
-                if os.path.exists(candidate):
+                if verify_model_ready(candidate):
                     return candidate
 
     return os.path.join(MODELS_DIR, target_filename)
@@ -264,7 +172,7 @@ def model_exists(model_name: Optional[str] = None) -> bool:
     key = canonical_model_key(model_name)
     if is_cloud_model(key):
         return bool(get_groq_api_key(load_config()))
-    return os.path.exists(resolve_model_path(key, fallback_any=False))
+    return verify_model_ready(resolve_model_path(key, fallback_any=False))
 
 
 def fallback_model_exists(cfg: Optional[Dict] = None) -> bool:
@@ -272,7 +180,7 @@ def fallback_model_exists(cfg: Optional[Dict] = None) -> bool:
     fb = cfg.get("local_fallback_model", "small.en-q5_1")
     if is_cloud_model(fb):
         fb = "small.en-q5_1"
-    return os.path.exists(resolve_model_path(fb, fallback_any=True))
+    return verify_model_ready(resolve_model_path(fb, fallback_any=True))
 
 
 def _ensure_dirs():
@@ -337,7 +245,7 @@ def ensure_initialized():
     _migrate_legacy_data()
 
 
-def load_config() -> Dict:
+def _load_config_unlocked() -> Dict:
     ensure_initialized()
     cfg = dict(DEFAULT_CONFIG)
     needs_dpapi_migration = False
@@ -358,11 +266,11 @@ def load_config() -> Dict:
             needs_dpapi_migration = True
     cfg["model"] = canonical_model_key(cfg.get("model"))
     if needs_dpapi_migration:
-        save_config(cfg)
+        _save_config_unlocked(cfg)
     return cfg
 
 
-def save_config(cfg: Dict) -> bool:
+def _save_config_unlocked(cfg: Dict) -> bool:
     _ensure_dirs()
     try:
         disk_cfg = dict(cfg)
@@ -378,6 +286,17 @@ def save_config(cfg: Dict) -> bool:
         return True
     except Exception:
         return False
+
+
+CONFIG_STORE = ConfigStore(_load_config_unlocked, _save_config_unlocked)
+
+
+def load_config() -> Dict:
+    return CONFIG_STORE.reload()
+
+
+def save_config(cfg: Dict) -> bool:
+    return CONFIG_STORE.save(cfg)
 
 
 def save_correction_record(record: Dict) -> bool:

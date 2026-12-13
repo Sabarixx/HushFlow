@@ -14,7 +14,10 @@ import shutil
 import ctypes
 from typing import Optional
 
-import customtkinter as ctk
+try:
+    import customtkinter as ctk
+except (ImportError, Exception):
+    ctk = None
 
 from app_paths import (
     APP_NAME,
@@ -210,6 +213,8 @@ class QuickFixWindow:
         self.root = None
 
     def show(self):
+        if ctk is None:
+            return
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
 
